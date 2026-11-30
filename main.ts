@@ -770,13 +770,168 @@ function enumeratePhase1(
   dfs(t0, f0, s0, depth, -1);
 }
 
+
+// ---------------------------------------------------------------------------
+// P1: multi-axis + inverse frames. The two-phase H subgroup is defined
+// relative to the UD axis, so rotating the cube in space (which face
+// pair plays the UD role) yields genuinely different phase-1 problems
+// and different endpoint sets for the same position. The inverse
+// position is a fourth frame: a solution for the inverse, read
+// backwards with each move inverted, solves the original.
+// ---------------------------------------------------------------------------
+
+const POS3: number[][] = [];
+const NRM3: number[][] = [];
+for (let face = 0; face < 6; face++) {
+  for (let r = 0; r < 3; r++) {
+    for (let c = 0; c < 3; c++) {
+      let pos: number[], nrm: number[];
+      if (face === 0) { nrm = [0, 1, 0]; pos = [c - 1, 1, r - 1]; }
+      else if (face === 1) { nrm = [1, 0, 0]; pos = [1, 1 - r, 1 - c]; }
+      else if (face === 2) { nrm = [0, 0, 1]; pos = [c - 1, 1 - r, 1]; }
+      else if (face === 3) { nrm = [0, -1, 0]; pos = [c - 1, -1, 1 - r]; }
+      else if (face === 4) { nrm = [-1, 0, 0]; pos = [-1, 1 - r, c - 1]; }
+      else { nrm = [0, 0, -1]; pos = [1 - c, 1 - r, -1]; }
+      POS3.push(pos); NRM3.push(nrm);
+    }
+  }
+}
+const FACELET_KEY = new Map<string, number>();
+for (let i = 0; i < 54; i++) FACELET_KEY.set(POS3[i].join(',') + '|' + NRM3[i].join(','), i);
+
+// rot 0: identity. rot 1: (x,y,z)->(x,z,-y), old F becomes U.
+// rot 2: (x,y,z)->(-y,x,z), old R becomes U.
+const ROT_FNS: ((v: number[]) => number[])[] = [
+  (v) => [v[0], v[1], v[2]],
+  (v) => [v[0], v[2], -v[1]],
+  (v) => [-v[1], v[0], v[2]],
+];
+const ROT_PERM: number[][] = [];
+const ROT_FACE_BACK: number[][] = []; // [rot][faceInRotatedFrame] = faceInOriginalFrame
+for (let rot = 0; rot < 3; rot++) {
+  const perm = new Array(54);
+  for (let i = 0; i < 54; i++) {
+    const p = ROT_FNS[rot](POS3[i]);
+    const n = ROT_FNS[rot](NRM3[i]);
+    perm[i] = FACELET_KEY.get(p.join(',') + '|' + n.join(','))!;
+  }
+  ROT_PERM.push(perm);
+  const back = new Array(6);
+  for (let f = 0; f < 6; f++) {
+    const centerIdx = f * 9 + 4;
+    const origIdx = perm.indexOf(centerIdx);
+    back[f] = ((origIdx / 9) | 0);
+  }
+  ROT_FACE_BACK.push(back);
+}
+
+function rotateFacelets(s: string, rot: number): string {
+  if (rot === 0) return s;
+  const perm = ROT_PERM[rot];
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[perm[i]] = s[i];
+  return out.join('');
+}
+
+function unrotateMoves(moves: number[], rot: number): number[] {
+  if (rot === 0) return moves;
+  const back = ROT_FACE_BACK[rot];
+  return moves.map((m) => back[(m / 3) | 0] * 3 + (m % 3));
+}
+
+function cubieToFacelets(c: Cubie): string {
+  const out = new Array(54);
+  for (let face = 0; face < 6; face++) out[face * 9 + 4] = FACE_NAMES[face];
+  for (let i = 0; i < 8; i++) {
+    for (let j = 0; j < 3; j++) {
+      out[CORNER_FACELET[i][(j + c.co[i]) % 3]] = CORNER_COLOR[c.cp[i]][j];
+    }
+  }
+  for (let i = 0; i < 12; i++) {
+    for (let j = 0; j < 2; j++) {
+      out[EDGE_FACELET[i][(j + c.eo[i]) % 2]] = EDGE_COLOR[c.ep[i]][j];
+    }
+  }
+  return out.join('');
+}
+
+function invertFacelets(s: string): string {
+  const c = faceletToCubie(s);
+  const inv: Cubie = {
+    cp: new Int8Array(8), co: new Int8Array(8),
+    ep: new Int8Array(12), eo: new Int8Array(12),
+  };
+  for (let i = 0; i < 8; i++) {
+    inv.cp[c.cp[i]] = i;
+    inv.co[c.cp[i]] = (3 - c.co[i]) % 3;
+  }
+  for (let i = 0; i < 12; i++) {
+    inv.ep[c.ep[i]] = i;
+    inv.eo[c.ep[i]] = c.eo[i];
+  }
+  return cubieToFacelets(inv);
+}
+
+function invertMoveSeq(moves: number[]): number[] {
+  const out: number[] = [];
+  for (let i = moves.length - 1; i >= 0; i--) out.push(p3Inverse(moves[i]));
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Full solve: anytime. A fast first solution sets the bar; then an
 // improving loop over total length L enumerates phase-1 endpoints and
 // keeps the best verified solution the node budget can buy.
 // ---------------------------------------------------------------------------
 
-function solveCube(facelets: string, nodeBudget: number): number[] {
+
+// The improvement loop on its own, so other frames can run it against
+// the incumbent's length without paying for their own Phase A: it
+// enumerates phase-1 endpoints at total lengths below capLen and keeps
+// anything shorter than the best length seen so far.
+function improveLoop(
+  c0: Cubie,
+  facelets: string,
+  budget: { nodes: number },
+  capLen: number,
+  h1: number,
+  seed: number[] | null,
+): number[] | null {
+  const verified = (moves: number[]): boolean =>
+    isSolvedFacelets(applyFaceletMoves(facelets, moves));
+  let best: number[] | null = seed;
+  let bestLen = seed ? Math.min(seed.length, capLen) : capLen;
+  const PER_L_BUDGET = 400_000;
+  for (let L = bestLen - 1; L >= h1 + 4 && budget.nodes > 0; L--) {
+    const sub = { nodes: Math.min(budget.nodes, PER_L_BUDGET) };
+    const d1Lo = Math.max(h1, L - 16);
+    const d1Hi = Math.min(12, L);
+    const splits: number[] = [];
+    for (let d1 = d1Lo; d1 <= d1Hi; d1++) splits.push(d1);
+    splits.sort((a, b) => Math.abs(a - (L - 11)) - Math.abs(b - (L - 11)));
+    let found = false;
+    for (const d1 of splits) {
+      if (sub.nodes <= 0 || found) break;
+      enumeratePhase1(c0, d1, sub, (cube, moves1) => {
+        const r2 = solvePhase2(cube, L - d1, sub);
+        if (r2) {
+          const cand = moves1.concat(r2);
+          if (cand.length < bestLen && verified(cand)) {
+            best = cand;
+            bestLen = cand.length;
+            found = true;
+            return true;
+          }
+        }
+        return false;
+      });
+    }
+    budget.nodes -= Math.min(budget.nodes, PER_L_BUDGET) - sub.nodes;
+  }
+  return best;
+}
+
+function solveFrame(facelets: string, budget: { nodes: number }, capLen: number): number[] | null {
   if (isSolvedFacelets(facelets)) return [];
 
   const c0 = faceletToCubie(facelets);
@@ -785,7 +940,6 @@ function solveCube(facelets: string, nodeBudget: number): number[] {
   const s0 = getSlice(c0);
   const h1 = hPhase1(t0, f0, s0);
 
-  const budget = { nodes: nodeBudget };
 
   const verified = (moves: number[]): boolean =>
     isSolvedFacelets(applyFaceletMoves(facelets, moves));
@@ -802,7 +956,7 @@ function solveCube(facelets: string, nodeBudget: number): number[] {
       }
     }
   }
-  if (!best) {
+  if (!best && capLen === Infinity) {
     // Last resort, generously but FINITELY budgeted: an unbounded
     // search (an earlier draft used MAX_SAFE_INTEGER) could eat the
     // whole run's 60 s on one pathological cube and leave the rest
@@ -821,49 +975,52 @@ function solveCube(facelets: string, nodeBudget: number): number[] {
     // Practically unreachable (two-phase solves any legal cube at
     // these depths), but an empty answer for this cube beats throwing
     // and leaving every later cube unanswered.
-    return [];
+    return null;
   }
 
-  // Phase B: improve on best, one move at a time, walking L down from
-  // best-1. Each L gets a bounded sub-budget: scanning upward from the
-  // phase-1 lower bound (an earlier draft) burned the whole budget on
-  // lengths that were never reachable.
-  const PER_L_BUDGET = 400_000;
-  for (let L = best.length - 1; L >= h1 + 4 && budget.nodes > 0; L--) {
-    const sub = { nodes: Math.min(budget.nodes, PER_L_BUDGET) };
-    const d1Lo = Math.max(h1, L - 16);
-    const d1Hi = Math.min(12, L);
-    // Try the most promising splits first: a random phase-1 endpoint
-    // typically needs ~11 phase-2 moves, so d1 near L-11 goes first.
-    const splits: number[] = [];
-    for (let d1 = d1Lo; d1 <= d1Hi; d1++) splits.push(d1);
-    splits.sort((a, b) => Math.abs(a - (L - 11)) - Math.abs(b - (L - 11)));
-    let found = false;
-    for (const d1 of splits) {
-      if (sub.nodes <= 0 || found) break;
-      enumeratePhase1(c0, d1, sub, (cube, moves1) => {
-        const r2 = solvePhase2(cube, L - d1, sub);
-        if (r2) {
-          const cand = moves1.concat(r2);
-          if (cand.length < best!.length && verified(cand)) {
-            best = cand;
-            found = true;
-            return true;
-          }
-        }
-        return false;
-      });
-    }
-    budget.nodes -= Math.min(budget.nodes, PER_L_BUDGET) - sub.nodes;
-    if (!found && sub.nodes > 0) {
-      // A full sub-budget spent with nodes to spare never happens (the
-      // enumeration either finds one or exhausts); if the enumeration
-      // completed under budget, shorter L is still worth trying.
-      continue;
-    }
-  }
+  const improved = improveLoop(c0, facelets, budget, Math.min(best.length, capLen), h1, best);
+  return improved ?? best;
+}
 
-  return best;
+
+function solveCubeMulti(facelets: string, nodeBudget: number): number[] {
+  if (isSolvedFacelets(facelets)) return [];
+  let best: number[] | null = null;
+  // Per-frame budget shares with rollover: the first frame must not
+  // starve the others (an earlier shared-pool version let frame 0 eat
+  // all 3M nodes, so the extra frames never ran at all).
+  const SHARES = [1_800_000, 400_000, 400_000, 400_000];
+  let carry = 0;
+
+  const frames: { fl: string; map: (m: number[]) => number[] }[] = [
+    { fl: facelets, map: (m) => m },
+    { fl: rotateFacelets(facelets, 1), map: (m) => unrotateMoves(m, 1) },
+    { fl: rotateFacelets(facelets, 2), map: (m) => unrotateMoves(m, 2) },
+    { fl: invertFacelets(facelets), map: (m) => invertMoveSeq(m) },
+  ];
+
+  for (let fi = 0; fi < frames.length; fi++) {
+    const fr = frames[fi];
+    const budget = { nodes: SHARES[fi] + carry };
+    const cap = best ? best.length : Infinity;
+    let got: number[] | null;
+    if (fi === 0 || !best) {
+      got = solveFrame(fr.fl, budget, cap);
+    } else {
+      const c0f = faceletToCubie(fr.fl);
+      const h1f = hPhase1(getTwist(c0f), getFlip(c0f), getSlice(c0f));
+      got = improveLoop(c0f, fr.fl, budget, cap, h1f, null);
+    }
+    carry = budget.nodes;
+    if (got) {
+      const mapped = fr.map(got);
+      if (isSolvedFacelets(applyFaceletMoves(facelets, mapped))) {
+        if (!best || mapped.length < best.length) best = mapped;
+      }
+    }
+    if (best && best.length <= 15) break; // at par-1 or better: stop spending
+  }
+  return best ?? [];
 }
 
 // ---------------------------------------------------------------------------
@@ -887,7 +1044,7 @@ for (const id of ids) {
   const outFile = join(outDir, 'solution.txt');
 
   const facelets = readFileSync(cubeFile, 'utf8').trim();
-  const solution = solveCube(facelets, 3000000);
+  const solution = solveCubeMulti(facelets, 3000000);
 
   mkdirSync(outDir, { recursive: true });
   writeFileSync(outFile, movesToString(solution) + '\n');
